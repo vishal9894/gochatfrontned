@@ -865,6 +865,7 @@ export default function ChatPage() {
                   backgroundColor: "#efeae2",
                 }}
               >
+				
                 <div className="mx-auto flex max-w-6xl flex-col">
                   {messages.length === 0 && (
                     <div className="my-auto flex flex-col items-center justify-center py-20 text-center">
