@@ -35,10 +35,14 @@ export const api = {
 		const res = await apiClient.post("/auth/login", payload)
 		return res.data
 	},
-	me: async () => {
-		const res = await apiClient.get("/auth/me")
-		return res.data
-	},
+  me: async () => {
+    const res = await apiClient.get("/auth/me")
+    return res.data
+  },
+  updatePublicKey: async (publicKey: string) => {
+    const res = await apiClient.put("/auth/public-key", { public_key: publicKey })
+    return res.data
+  },
 	listUsers: async () => {
 		const res = await apiClient.get("/users")
 		return res.data
