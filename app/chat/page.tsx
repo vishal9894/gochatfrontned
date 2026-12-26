@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { useAuthStore } from "@/store/useAuthStore"
+import { LoadingScreen } from "@/components/ui/LoadingScreen"
 import { useChatStore, type Message } from "@/store/useChatStore"
 import { api } from "@/lib/api"
 import { SocketClient, type SocketMessage } from "@/lib/socket"
@@ -434,7 +435,7 @@ export default function ChatPage() {
   }
 
   async function deleteMessage(messageId: string) {
-    if (!activeRoomId || !confirm("Delete this message?")) return
+    if (!activeRoomId) return
     setDeletingMessageId(messageId)
 
     try {
@@ -587,6 +588,10 @@ export default function ChatPage() {
       }
     })
   }, [messages])
+
+  if (!hydrated || !token || (!user && initializing)) {
+    return <LoadingScreen subtitle="Loading your conversations..." />
+  }
 
   return (
     <div className="h-[100dvh] overflow-hidden bg-[#f1f5f9] ">

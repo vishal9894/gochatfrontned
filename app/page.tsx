@@ -3,6 +3,7 @@
 import { useEffect } from "react"
 import { useRouter } from "next/navigation"
 import { useAuthStore } from "@/store/useAuthStore"
+import { LoadingScreen } from "@/components/ui/LoadingScreen"
 
 export default function HomePage() {
 	const router = useRouter()
@@ -17,11 +18,6 @@ export default function HomePage() {
 			router.replace("/chat")
 		}
 	}, [token, hydrated, router])
-	
 
-	return (
-		<div className="flex h-screen items-center justify-center">
-			<div className="text-sm text-muted-foreground">Loading...</div>
-		</div>
-	)
+	return <LoadingScreen />
 }
