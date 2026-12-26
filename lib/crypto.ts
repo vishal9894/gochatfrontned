@@ -3,12 +3,11 @@ import * as openpgp from "openpgp"
 const PRIVATE_KEY_STORAGE = "pgp_private_key"
 const PUBLIC_KEY_STORAGE = "pgp_public_key"
 
-export async function generateKeys(username: string, password: string) {
+export async function generateKeys(username: string) {
   const { privateKey, publicKey } = await openpgp.generateKey({
     type: "ecc",
     curve: "ed25519Legacy",
     userIDs: [{ name: username }],
-    passphrase: password,
   })
   return { privateKey, publicKey }
 }
@@ -38,13 +37,12 @@ export async function encryptMessage(plaintext: string, recipientPublicKey: stri
   return encrypted as string
 }
 
-export async function decryptMessage(ciphertext: string, privateKeyArmored: string, passphrase: string): Promise<string> {
+export async function decryptMessage(ciphertext: string, privateKeyArmored: string): Promise<string> {
   const privKey = await openpgp.readPrivateKey({ armoredKey: privateKeyArmored })
-  const decryptedKey = await openpgp.decryptKey({ privateKey: privKey, passphrase })
   const message = await openpgp.readMessage({ armoredMessage: ciphertext })
   const { data } = await openpgp.decrypt({
     message,
-    decryptionKeys: decryptedKey,
+    decryptionKeys: privKey,
   })
   return data as string
 }

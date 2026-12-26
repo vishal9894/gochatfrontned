@@ -61,7 +61,7 @@ export default function ChatPage() {
   )
 
   const [allUsers, setAllUsers] = useState<
-    { id: string; username: string }[]
+    { id: string; username: string; public_key?: string }[]
   >([])
 
   const typingSenderName = useMemo(() => {
@@ -111,8 +111,8 @@ export default function ChatPage() {
   }, [])
 
   useEffect(() => {
-    requestNotificationPermission().then(setNotificationsEnabled)
-  }, [])
+    if (!token) router.replace("/login")
+  }, [token, router])
 
   useEffect(() => {
     let mounted = true
@@ -204,17 +204,36 @@ export default function ChatPage() {
 
     socket.onMessage((msg: SocketMessage) => {
       if (msg.type === "message" && msg.room_id === roomId) {
+        const rawContent = msg.content || ""
         const full: Message = {
           id: msg.message_id || "",
           room_id: msg.room_id || "",
           sender_id: msg.user_id || "",
           sender_name: msg.sender_name || "",
-          content: msg.content || "",
+          content: rawContent,
           type: "text",
           parent_message_id: msg.parent_message_id || "",
           parent_content: msg.parent_content || "",
           parent_sender_name: msg.parent_sender_name || "",
           created_at: msg.created_at || new Date().toISOString(),
+        }
+
+        const priv = typeof window !== "undefined" ? localStorage.getItem("pgp_private_key") : null
+        if (priv && msg.user_id !== user.id && rawContent.includes("BEGIN PGP MESSAGE")) {
+          import("@/lib/crypto").then(({ decryptMessage }) =>
+            decryptMessage(rawContent, priv)
+              .then((dec) => {
+                useChatStore.setState({
+                  messages: {
+                    ...useChatStore.getState().messages,
+                    [roomId]: (useChatStore.getState().messages[roomId] || []).map((m) =>
+                      m.id === full.id ? { ...m, content: dec } : m
+                    ),
+                  },
+                })
+              })
+              .catch(() => {})
+          )
         }
 
         if (full.sender_id === user.id) {
@@ -429,10 +448,21 @@ export default function ChatPage() {
     }, 2000)
   }
 
-  function handleSubmit(e: React.FormEvent<HTMLFormElement>) {
+  async function handleSubmit(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault()
     const content = messageInput.trim()
     if (!content || !user?.id || !activeRoomId) return
+
+    const recipient = otherUser
+    let sendContent = content
+    if (recipient?.public_key) {
+      try {
+        const { encryptMessage } = await import("@/lib/crypto")
+        sendContent = await encryptMessage(content, recipient.public_key)
+      } catch (e) {
+        console.error("encrypt failed", e)
+      }
+    }
 
     const optimisticMsg: Message = {
       id: `temp-${Date.now()}`,
@@ -453,10 +483,10 @@ export default function ChatPage() {
     const socket = socketRef.current
 
     if (socket && socketStatus === "connected") {
-      socket.sendMessage(activeRoomId, content, user.id, replyTo?.id)
+      socket.sendMessage(activeRoomId, sendContent, user.id, replyTo?.id)
     } else {
       pendingMessagesRef.current.push({
-        content,
+        content: sendContent,
         roomId: activeRoomId,
         userId: user.id,
         parentId: replyTo?.id,

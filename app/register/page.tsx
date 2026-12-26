@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation"
 import Link from "next/link"
 import { useAuthStore } from "@/store/useAuthStore"
 import { api } from "@/lib/api"
+import { generateKeys, storeKeys } from "@/lib/crypto"
 
 export default function RegisterPage() {
 	const router = useRouter()
@@ -26,6 +27,11 @@ export default function RegisterPage() {
 			setToken(res.token)
 			setUser(res.user)
 			localStorage.setItem("token", res.token)
+			const { privateKey, publicKey } = await generateKeys(username)
+			await storeKeys(privateKey, publicKey)
+			try {
+				await api.updatePublicKey(publicKey)
+			} catch {}
 			router.replace("/chat")
 		} catch (err: any) {
 			setError(err.message || "Registration failed")
