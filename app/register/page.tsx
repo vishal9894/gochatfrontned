@@ -1,16 +1,22 @@
 "use client"
 
-import { useState } from "react"
+import { useState, useEffect } from "react"
 import { useRouter } from "next/navigation"
 import Link from "next/link"
 import { useAuthStore } from "@/store/useAuthStore"
 import { api } from "@/lib/api"
-import { generateKeys, storeKeys } from "@/lib/crypto"
+import { ensureUserKeys } from "@/lib/crypto"
 
 export default function RegisterPage() {
 	const router = useRouter()
 	const setToken = useAuthStore((s) => s.setToken)
 	const setUser = useAuthStore((s) => s.setUser)
+	const token = useAuthStore((s) => s.token)
+	const hydrated = useAuthStore((s) => s.hydrated)
+
+	useEffect(() => {
+		if (hydrated && token) router.replace("/chat")
+	}, [hydrated, token, router])
 
 	const [username, setUsername] = useState("")
 	const [email, setEmail] = useState("")
@@ -25,13 +31,9 @@ export default function RegisterPage() {
 		try {
 			const res = await api.register({ username, email, password })
 			setToken(res.token)
-			setUser(res.user)
 			localStorage.setItem("token", res.token)
-			const { privateKey, publicKey } = await generateKeys(username)
-			await storeKeys(privateKey, publicKey)
-			try {
-				await api.updatePublicKey(publicKey)
-			} catch {}
+			const { publicKey } = await ensureUserKeys(res.user, api.updatePublicKey)
+			setUser({ ...res.user, public_key: publicKey })
 			router.replace("/chat")
 		} catch (err: any) {
 			setError(err.message || "Registration failed")

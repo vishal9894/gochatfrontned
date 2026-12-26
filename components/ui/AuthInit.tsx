@@ -10,16 +10,24 @@ export function AuthInit() {
 	useEffect(() => {
 		if (done.current) return
 		done.current = true
-		const token = typeof window !== "undefined" ? localStorage.getItem("token") : null
-		if (!token) return
-		useAuthStore.setState({ token })
-		api.me()
-			.then((u) => {
-				useAuthStore.setState({ user: u })
-			})
+	const token = typeof window !== "undefined" ? localStorage.getItem("token") : null
+	if (!token) {
+		useAuthStore.getState().setHydrated(true)
+		return
+	}
+	useAuthStore.setState({ token })
+	useAuthStore.getState().setHydrated(true)
+	api.me()
+		.then(async (u) => {
+			useAuthStore.setState({ user: u })
+			const { ensureUserKeys } = await import("@/lib/crypto")
+			const { publicKey } = await ensureUserKeys(u, api.updatePublicKey)
+			useAuthStore.setState({ user: { ...u, public_key: publicKey } })
+		})
 			.catch(() => {
-				// Don't wipe localStorage on me() failure; keep token for API calls
-				useAuthStore.getState().setUser(null)
+				localStorage.removeItem("token")
+				useAuthStore.setState({ user: null, token: null })
+				if (typeof window !== "undefined") window.location.replace("/login")
 			})
 	}, [])
 

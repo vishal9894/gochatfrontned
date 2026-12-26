@@ -110,11 +110,14 @@ export default function ChatPage() {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" })
   }, [])
 
+  const hydrated = useAuthStore((s) => s.hydrated)
   useEffect(() => {
+    if (!hydrated) return
     if (!token) router.replace("/login")
-  }, [token, router])
+  }, [hydrated, token, router])
 
   useEffect(() => {
+    if (!token || !user?.id) return
     let mounted = true
 
     async function init() {
@@ -136,9 +139,7 @@ export default function ChatPage() {
         const roomList = roomsRes.rooms || []
         setRooms(roomList)
 
-        if (roomList.length > 0 && !activeRoomId) {
-          setActiveRoomId(roomList[0].id)
-        }
+        // Do not auto-select a room; show splash by default
       } catch (e) {
         console.error("Failed to load initial data", e)
       } finally {
@@ -152,23 +153,45 @@ export default function ChatPage() {
       mounted = false
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
+  }, [token, user?.id])
 
   useEffect(() => {
     const roomId = activeRoomId
     if (!roomId || !user?.id || !token) return
+    const currentUser = user
 
     unreadRef.current = 0
     document.title = "ChatApp"
 
+    async function getPrivateKey() {
+      const { ensureUserKeys, getStoredPrivateKey } = await import("@/lib/crypto")
+      let priv = getStoredPrivateKey(currentUser.id)
+      if (!priv) {
+        const keys = await ensureUserKeys(currentUser, api.updatePublicKey)
+        priv = keys.privateKey
+      }
+      return priv
+    }
+
     async function loadMessages(rid: string) {
       try {
-        const msgs = await api.listMessages(rid)
+        const [msgs, priv] = await Promise.all([
+          api.listMessages(rid),
+          getPrivateKey(),
+        ])
+        const list = msgs.messages || []
+        const { decryptIfNeeded } = await import("@/lib/crypto")
+        const decrypted = await Promise.all(
+          list.map(async (m: Message) => ({
+            ...m,
+            content: await decryptIfNeeded(m.content, priv),
+            parent_content: m.parent_content
+              ? await decryptIfNeeded(m.parent_content, priv)
+              : m.parent_content,
+          }))
+        )
         useChatStore.setState({
-          messages: {
-            ...useChatStore.getState().messages,
-            [rid]: msgs.messages || [],
-          },
+          messages: { ...useChatStore.getState().messages, [rid]: decrypted },
         })
       } catch (e) {
         console.error("Failed to load messages", e)
@@ -202,56 +225,52 @@ export default function ChatPage() {
       }
     })
 
-    socket.onMessage((msg: SocketMessage) => {
+    socket.onMessage(async (msg: SocketMessage) => {
       if (msg.type === "message" && msg.room_id === roomId) {
         const rawContent = msg.content || ""
+        const rawParentContent = msg.parent_content || ""
+        const priv = await getPrivateKey()
+        const { decryptIfNeeded } = await import("@/lib/crypto")
+        const [decryptedContent, decryptedParentContent] = await Promise.all([
+          decryptIfNeeded(rawContent, priv),
+          rawParentContent ? decryptIfNeeded(rawParentContent, priv) : Promise.resolve(""),
+        ])
+
         const full: Message = {
           id: msg.message_id || "",
           room_id: msg.room_id || "",
           sender_id: msg.user_id || "",
           sender_name: msg.sender_name || "",
-          content: rawContent,
+          content: decryptedContent,
           type: "text",
           parent_message_id: msg.parent_message_id || "",
-          parent_content: msg.parent_content || "",
+          parent_content: decryptedParentContent,
           parent_sender_name: msg.parent_sender_name || "",
           created_at: msg.created_at || new Date().toISOString(),
         }
 
-        const priv = typeof window !== "undefined" ? localStorage.getItem("pgp_private_key") : null
-        if (priv && msg.user_id !== user.id && rawContent.includes("BEGIN PGP MESSAGE")) {
-          import("@/lib/crypto").then(({ decryptMessage }) =>
-            decryptMessage(rawContent, priv)
-              .then((dec) => {
-                useChatStore.setState({
-                  messages: {
-                    ...useChatStore.getState().messages,
-                    [roomId]: (useChatStore.getState().messages[roomId] || []).map((m) =>
-                      m.id === full.id ? { ...m, content: dec } : m
-                    ),
-                  },
-                })
-              })
-              .catch(() => {})
-          )
-        }
-
-        if (full.sender_id === user.id) {
+        if (full.sender_id === currentUser.id) {
+          const currentMsgs = useChatStore.getState().messages[roomId] || []
+          let removedTemp = false
+          const nextMsgs = currentMsgs.filter((m) => {
+            if (m.id === full.id) return false
+            if (!removedTemp && m.id.startsWith("temp-") && m.content === full.content) {
+              removedTemp = true
+              return false
+            }
+            return true
+          })
           useChatStore.setState({
             messages: {
               ...useChatStore.getState().messages,
-              [roomId]: (
-                useChatStore.getState().messages[roomId] || []
-              )
-                .filter(
-                  (m) =>
-                    !(m.id.startsWith("temp-") && m.content === full.content)
-                )
-                .concat(full),
+              [roomId]: nextMsgs.concat(full),
             },
           })
         } else {
-          addMessage(full)
+          const currentMsgs = useChatStore.getState().messages[roomId] || []
+          if (!currentMsgs.some((m) => m.id === full.id)) {
+            addMessage(full)
+          }
 
           if (document.visibilityState !== "visible") {
             unreadRef.current += 1
@@ -453,15 +472,50 @@ export default function ChatPage() {
     const content = messageInput.trim()
     if (!content || !user?.id || !activeRoomId) return
 
-    const recipient = otherUser
-    let sendContent = content
-    if (recipient?.public_key) {
+    const replySnapshot = replyTo
+    const { encryptMessage, ensureUserKeys, getStoredPublicKey } = await import("@/lib/crypto")
+
+    let selfKey = getStoredPublicKey(user.id)
+    if (!selfKey) {
+      const keys = await ensureUserKeys(user, api.updatePublicKey)
+      selfKey = keys.publicKey
+    }
+
+    const participantIds = (activeRoom?.participants || []).filter((p) => p !== user.id)
+    let latestUsers = allUsers
+    const missingRecipientKey = participantIds.some((pid) => {
+      const found = latestUsers.find((u) => u.id === pid)
+      return !found || !found.public_key
+    })
+
+    if (missingRecipientKey) {
       try {
-        const { encryptMessage } = await import("@/lib/crypto")
-        sendContent = await encryptMessage(content, recipient.public_key)
-      } catch (e) {
-        console.error("encrypt failed", e)
+        const usersRes = await api.listUsers()
+        const refreshed = (usersRes.users || []).filter(
+          (u: { id: string; username: string; public_key?: string }) => u.id !== user.id
+        )
+        latestUsers = refreshed
+        setAllUsers(refreshed)
+        setUsers(refreshed)
+      } catch (err) {
+        console.error("Failed to refresh recipient public keys", err)
       }
+    }
+
+    const recipientKeys = participantIds
+      .map((pid) => latestUsers.find((u) => u.id === pid)?.public_key)
+      .filter(Boolean) as string[]
+
+    let sendContent = content
+    if (recipientKeys.length > 0) {
+      const keys = [selfKey, ...recipientKeys].filter(Boolean) as string[]
+      try {
+        sendContent = await encryptMessage(content, keys)
+      } catch (err) {
+        console.error("encrypt failed", err)
+      }
+    } else {
+      console.warn("Recipient public key not available; sending unencrypted message")
     }
 
     const optimisticMsg: Message = {
@@ -471,9 +525,9 @@ export default function ChatPage() {
       sender_name: user.username,
       content,
       type: "text",
-      parent_message_id: replyTo?.id,
-      parent_content: replyTo?.content,
-      parent_sender_name: replyTo?.sender_name,
+      parent_message_id: replySnapshot?.id,
+      parent_content: replySnapshot?.content,
+      parent_sender_name: replySnapshot?.sender_name,
       created_at: new Date().toISOString(),
     }
 
@@ -483,13 +537,13 @@ export default function ChatPage() {
     const socket = socketRef.current
 
     if (socket && socketStatus === "connected") {
-      socket.sendMessage(activeRoomId, sendContent, user.id, replyTo?.id)
+      socket.sendMessage(activeRoomId, sendContent, user.id, replySnapshot?.id)
     } else {
       pendingMessagesRef.current.push({
         content: sendContent,
         roomId: activeRoomId,
         userId: user.id,
-        parentId: replyTo?.id,
+        parentId: replySnapshot?.id,
       })
       if (token) socket?.connect(token, user.id)
     }
@@ -535,7 +589,7 @@ export default function ChatPage() {
   }, [messages])
 
   return (
-    <div className="h-[100dvh] overflow-hidden bg-[#eef2f7] ">
+    <div className="h-[100dvh] overflow-hidden bg-[#f1f5f9] ">
       <style jsx global>{`
         @keyframes chatFadeUp {
           from { opacity: 0; transform: translateY(10px); }
@@ -766,7 +820,7 @@ export default function ChatPage() {
         </aside>
 
         {/* Main chat */}
-        <main className="flex min-w-0 flex-1 flex-col bg-[#efeae2] ">
+        <main className="flex min-w-0 flex-1 flex-col bg-[#f8fafc] ">
           {!activeRoomId ? (
             <div className="flex flex-1 flex-col items-center justify-center px-6 text-center">
               <div className="relative mb-6">
@@ -953,7 +1007,7 @@ export default function ChatPage() {
                             <div
                               className={`message-bubble relative px-3 py-2 ${
                                 mine
-                                  ? "bg-[#dcf8c6] text-slate-800"
+                                  ? "bg-indigo-100 text-slate-800"
                                   : "bg-white text-slate-800"
                               } ${
                                 mine
@@ -1117,7 +1171,7 @@ export default function ChatPage() {
                   <button
                     type="submit"
                     disabled={!messageInput.trim()}
-                    className="flex h-12 w-12 shrink-0 items-center justify-center rounded-full bg-[#00a884] text-white shadow-lg shadow-emerald-600/20 transition hover:bg-[#008f6f] active:scale-95 disabled:cursor-not-allowed disabled:bg-slate-200 disabled:shadow-none"
+                    className="flex h-12 w-12 shrink-0 items-center justify-center rounded-full bg-indigo-600 text-white shadow-lg shadow-emerald-600/20 transition hover:bg-indigo-700 active:scale-95 disabled:cursor-not-allowed disabled:bg-slate-200 disabled:shadow-none"
                     title="Send"
                   >
                     <Send size={18} />

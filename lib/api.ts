@@ -70,6 +70,7 @@ export const api = {
 	listMessages: async (roomId: string, before?: string) => {
 		const params = before ? { before } : undefined
 		const res = await apiClient.get(`/rooms/${roomId}/messages`, { params })
+		console.log(res.data)
 		return res.data
 	},
 	deleteMessage: async (roomId: string, messageId: string) => {
