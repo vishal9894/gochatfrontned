@@ -31,8 +31,16 @@ export default function LoginPage() {
 			setToken(res.token)
 			localStorage.setItem("token", res.token)
 			const { ensureUserKeys } = await import("@/lib/crypto")
-			const { publicKey } = await ensureUserKeys(res.user, api.updatePublicKey)
-			setUser({ ...res.user, public_key: publicKey })
+			const { publicKey, encryptedPrivateKey } = await ensureUserKeys(
+				res.user,
+				api.updatePublicKey,
+				password
+			)
+			setUser({
+				...res.user,
+				...(publicKey ? { public_key: publicKey } : {}),
+				...(encryptedPrivateKey ? { encrypted_private_key: encryptedPrivateKey } : {}),
+			})
 			router.replace("/chat")
 		} catch (err: any) {
 			setError(err.message || "Login failed")

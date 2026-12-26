@@ -39,8 +39,11 @@ export const api = {
     const res = await apiClient.get("/auth/me")
     return res.data
   },
-  updatePublicKey: async (publicKey: string) => {
-    const res = await apiClient.put("/auth/public-key", { public_key: publicKey })
+  updatePublicKey: async (publicKey: string, encryptedPrivateKey?: string) => {
+    const res = await apiClient.put("/auth/public-key", {
+      public_key: publicKey,
+      ...(encryptedPrivateKey ? { encrypted_private_key: encryptedPrivateKey } : {}),
+    })
     return res.data
   },
 	listUsers: async () => {

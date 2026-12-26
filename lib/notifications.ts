@@ -41,8 +41,8 @@ export function showNotification(payload: NotificationPayload) {
 
 	const options: NotificationOptions = {
 		body: payload.content,
-		icon: "/favicon.ico",
-		badge: "/favicon.ico",
+		icon: "/icon.svg",
+		badge: "/icon.svg",
 		tag: `chat-${payload.roomId}`,
 		requireInteraction: false,
 		data: {

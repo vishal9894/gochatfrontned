@@ -52,12 +52,16 @@ export class SocketClient {
 		this.currentUserID = userID
 		this.closed = false
 
-		if (this.socket && (this.socket.readyState === WebSocket.OPEN || this.socket.readyState === WebSocket.CONNECTING)) {
+		if (this.socket && this.socket.readyState === WebSocket.OPEN) {
 			this.setStatus("connected")
 			// Rejoin room if we were in one
 			if (this.currentRoomId && this.currentUserID) {
 				this.joinRoom(this.currentRoomId, this.currentUserID)
 			}
+			return
+		}
+		if (this.socket && this.socket.readyState === WebSocket.CONNECTING) {
+			this.setStatus("connecting")
 			return
 		}
 

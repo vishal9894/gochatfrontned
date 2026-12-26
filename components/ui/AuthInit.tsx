@@ -21,8 +21,14 @@ export function AuthInit() {
 		.then(async (u) => {
 			useAuthStore.setState({ user: u })
 			const { ensureUserKeys } = await import("@/lib/crypto")
-			const { publicKey } = await ensureUserKeys(u, api.updatePublicKey)
-			useAuthStore.setState({ user: { ...u, public_key: publicKey } })
+			const { publicKey, encryptedPrivateKey } = await ensureUserKeys(u, api.updatePublicKey)
+			useAuthStore.setState({
+				user: {
+					...u,
+					...(publicKey ? { public_key: publicKey } : {}),
+					...(encryptedPrivateKey ? { encrypted_private_key: encryptedPrivateKey } : {}),
+				},
+			})
 		})
 			.catch(() => {
 				localStorage.removeItem("token")

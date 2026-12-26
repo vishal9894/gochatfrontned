@@ -46,13 +46,64 @@ export function isEncryptedMessage(text: string | undefined | null): boolean {
   return typeof text === "string" && text.includes("BEGIN PGP MESSAGE")
 }
 
-const inFlightKeyEnsures = new Map<string, Promise<{ privateKey: string; publicKey: string }>>()
+export async function encryptPrivateKeyBackup(privateKey: string, password: string): Promise<string> {
+  const encrypted = await openpgp.encrypt({
+    message: await openpgp.createMessage({ text: privateKey }),
+    passwords: [password],
+  })
+  return encrypted as string
+}
+
+export async function decryptPrivateKeyBackup(
+  backupArmored: string,
+  password: string
+): Promise<{ privateKey: string; publicKey: string }> {
+  const message = await openpgp.readMessage({ armoredMessage: backupArmored })
+  const { data } = await openpgp.decrypt({
+    message,
+    passwords: [password],
+  })
+  const privateKey = data as string
+  const parsedPriv = await openpgp.readPrivateKey({ armoredKey: privateKey })
+  const publicKey = parsedPriv.toPublic().armor()
+  return { privateKey, publicKey }
+}
+
+type KeyUser = {
+  id: string
+  username: string
+  public_key?: string
+  encrypted_private_key?: string
+}
+
+type SyncKeyFn = (publicKey: string, encryptedPrivateKey?: string) => Promise<unknown>
+
+const inFlightKeyEnsures = new Map<
+  string,
+  Promise<{ privateKey: string | null; publicKey: string | null; encryptedPrivateKey?: string }>
+>()
+
+function tryMigrateLegacyKeys(user: KeyUser): { privateKey: string; publicKey: string } | null {
+  const legacyPriv = localStorage.getItem(PRIVATE_KEY_STORAGE)
+  const legacyPub = localStorage.getItem(PUBLIC_KEY_STORAGE)
+  const owner = localStorage.getItem(KEY_OWNER_STORAGE)
+  const canMigrate =
+    legacyPriv &&
+    legacyPub &&
+    (!owner || owner === user.id) &&
+    (!user.public_key || user.public_key === legacyPub)
+
+  if (!canMigrate) return null
+  return { privateKey: legacyPriv, publicKey: legacyPub }
+}
 
 export function ensureUserKeys(
-  user: { id: string; username: string; public_key?: string },
-  syncPublicKey: (publicKey: string) => Promise<unknown>
-): Promise<{ privateKey: string; publicKey: string }> {
-  const existing = inFlightKeyEnsures.get(user.id)
+  user: KeyUser,
+  syncPublicKey: SyncKeyFn,
+  password?: string
+): Promise<{ privateKey: string | null; publicKey: string | null; encryptedPrivateKey?: string }> {
+  const cacheKey = `${user.id}:${password ? "with-pw" : "no-pw"}`
+  const existing = inFlightKeyEnsures.get(cacheKey)
   if (existing) return existing
 
   const promise = (async () => {
@@ -60,35 +111,72 @@ export function ensureUserKeys(
       throw new Error("Cannot manage PGP keys on the server")
     }
 
+    // 1. If password is available and server already has an encrypted backup, restore it
+    if (password && user.encrypted_private_key) {
+      try {
+        const restored = await decryptPrivateKeyBackup(user.encrypted_private_key, password)
+        await storeKeys(restored.privateKey, restored.publicKey, user.id)
+        if (user.public_key !== restored.publicKey) {
+          try {
+            await syncPublicKey(restored.publicKey)
+          } catch (err) {
+            console.error("Failed to sync restored public key", err)
+          }
+        }
+        return {
+          privateKey: restored.privateKey,
+          publicKey: restored.publicKey,
+          encryptedPrivateKey: user.encrypted_private_key,
+        }
+      } catch (err) {
+        console.warn("Could not decrypt existing private key backup with password:", err)
+      }
+    }
+
     let privateKey = getStoredPrivateKey(user.id)
     let publicKey = getStoredPublicKey(user.id)
 
-    // Migrate legacy unscoped keypair only if it belongs to this user
+    // 2. Migrate legacy unscoped keypair only if it belongs to this user
     if (!privateKey || !publicKey) {
-      const legacyPriv = localStorage.getItem(PRIVATE_KEY_STORAGE)
-      const legacyPub = localStorage.getItem(PUBLIC_KEY_STORAGE)
-      const owner = localStorage.getItem(KEY_OWNER_STORAGE)
-      const canMigrate =
-        legacyPriv &&
-        legacyPub &&
-        (!owner || owner === user.id) &&
-        (!user.public_key || user.public_key === legacyPub)
-
-      if (canMigrate) {
-        privateKey = legacyPriv
-        publicKey = legacyPub
+      const migrated = tryMigrateLegacyKeys(user)
+      if (migrated) {
+        privateKey = migrated.privateKey
+        publicKey = migrated.publicKey
         await storeKeys(privateKey, publicKey, user.id)
       }
     }
 
+    // 3. If still no local keypair:
+    //    - If server already has an encrypted backup (and we have no password yet), wait for user password restore
+    //      instead of generating a conflicting keypair that breaks other devices.
+    //    - Otherwise generate a new keypair.
     if (!privateKey || !publicKey) {
+      if (user.encrypted_private_key && !password) {
+        return {
+          privateKey: null,
+          publicKey: user.public_key || null,
+          encryptedPrivateKey: user.encrypted_private_key,
+        }
+      }
       const generated = await generateKeys(user.username)
       privateKey = generated.privateKey
       publicKey = generated.publicKey
       await storeKeys(privateKey, publicKey, user.id)
     }
 
-    if (user.public_key !== publicKey) {
+    // 4. If we have the password and no valid backup on server yet, upload encrypted backup + public key
+    if (password) {
+      const backup = await encryptPrivateKeyBackup(privateKey, password)
+      try {
+        await syncPublicKey(publicKey, backup)
+      } catch (err) {
+        console.error("Failed to upload encrypted key backup", err)
+      }
+      return { privateKey, publicKey, encryptedPrivateKey: backup }
+    }
+
+    // 5. Without password: only upload publicKey if server has no encrypted backup from another device
+    if (!user.encrypted_private_key && user.public_key !== publicKey) {
       try {
         await syncPublicKey(publicKey)
       } catch (err) {
@@ -96,12 +184,16 @@ export function ensureUserKeys(
       }
     }
 
-    return { privateKey, publicKey }
+    return {
+      privateKey,
+      publicKey,
+      encryptedPrivateKey: user.encrypted_private_key,
+    }
   })().finally(() => {
-    inFlightKeyEnsures.delete(user.id)
+    inFlightKeyEnsures.delete(cacheKey)
   })
 
-  inFlightKeyEnsures.set(user.id, promise)
+  inFlightKeyEnsures.set(cacheKey, promise)
   return promise
 }
 

@@ -91,12 +91,18 @@ export default function ChatPage() {
   const [chatSearch, setChatSearch] = useState("")
   const [userSearch, setUserSearch] = useState("")
   const [messageInput, setMessageInput] = useState("")
+  const [keySyncMode, setKeySyncMode] = useState<"none" | "backup" | "restore">("none")
+  const [syncPassword, setSyncPassword] = useState("")
+  const [syncError, setSyncError] = useState("")
+  const [syncingKeys, setSyncingKeys] = useState(false)
+  const [keySyncVersion, setKeySyncVersion] = useState(0)
 
   const socketRef = useRef<SocketClient | null>(null)
   const typingTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const bottomRef = useRef<HTMLDivElement | null>(null)
   const unreadRef = useRef(0)
   const contextMenuRef = useRef<HTMLDivElement | null>(null)
+  const refreshRoomMessagesRef = useRef<(() => void) | null>(null)
 
   const pendingMessagesRef = useRef<
     Array<{
@@ -200,12 +206,14 @@ export default function ChatPage() {
     }
 
     loadMessages(roomId)
+    refreshRoomMessagesRef.current = () => loadMessages(roomId)
 
     const wsUrl =
       process.env.NEXT_PUBLIC_WS_URL || "ws://localhost:8080/api/v1/ws"
 
     const socket = new SocketClient(wsUrl)
     socket.setUserID(user.id)
+    let connectedBefore = false
 
     socket.onStatusChange((status) => {
       setSocketStatus(status)
@@ -223,6 +231,10 @@ export default function ChatPage() {
           }
         }
         socket.joinRoom(roomId, user.id)
+        if (connectedBefore) {
+          loadMessages(roomId)
+        }
+        connectedBefore = true
       }
     })
 
@@ -316,6 +328,7 @@ export default function ChatPage() {
     socketRef.current = socket
 
     return () => {
+      refreshRoomMessagesRef.current = null
       socket.leaveRoom(roomId, user.id)
       socket.disconnect()
       socketRef.current = null
@@ -325,7 +338,29 @@ export default function ChatPage() {
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeRoomId, user?.id, token])
+  }, [activeRoomId, user?.id, token, keySyncVersion])
+
+  useEffect(() => {
+    if (!user?.id) {
+      setKeySyncMode("none")
+      return
+    }
+    import("@/lib/crypto").then(({ getStoredPublicKey, getStoredPrivateKey }) => {
+      const localPub = getStoredPublicKey(user.id)
+      const localPriv = getStoredPrivateKey(user.id)
+      if (user.encrypted_private_key) {
+        if (!localPriv || !localPub || (user.public_key && localPub !== user.public_key)) {
+          setKeySyncMode("restore")
+        } else {
+          setKeySyncMode("none")
+        }
+      } else if (localPriv && localPub) {
+        setKeySyncMode("backup")
+      } else {
+        setKeySyncMode("none")
+      }
+    })
+  }, [user?.id, user?.public_key, user?.encrypted_private_key, keySyncVersion])
 
   useEffect(() => {
     scrollToBottom()
@@ -336,6 +371,7 @@ export default function ChatPage() {
       if (document.visibilityState === "visible") {
         unreadRef.current = 0
         document.title = "ChatApp"
+        refreshRoomMessagesRef.current?.()
       }
     }
 
@@ -468,6 +504,40 @@ export default function ChatPage() {
     }, 2000)
   }
 
+  async function handleKeySync(e: React.FormEvent<HTMLFormElement>) {
+    e.preventDefault()
+    if (!user?.id || !syncPassword) return
+    setSyncError("")
+    setSyncingKeys(true)
+    try {
+      const { decryptPrivateKeyBackup, ensureUserKeys, storeKeys } = await import("@/lib/crypto")
+      if (keySyncMode === "restore" && user.encrypted_private_key) {
+        const restored = await decryptPrivateKeyBackup(user.encrypted_private_key, syncPassword)
+        await storeKeys(restored.privateKey, restored.publicKey, user.id)
+        if (user.public_key !== restored.publicKey) {
+          await api.updatePublicKey(restored.publicKey)
+        }
+        useAuthStore.setState({ user: { ...user, public_key: restored.publicKey } })
+      } else {
+        const res = await ensureUserKeys(user, api.updatePublicKey, syncPassword)
+        useAuthStore.setState({
+          user: {
+            ...user,
+            ...(res.publicKey ? { public_key: res.publicKey } : {}),
+            ...(res.encryptedPrivateKey ? { encrypted_private_key: res.encryptedPrivateKey } : {}),
+          },
+        })
+      }
+      setSyncPassword("")
+      setKeySyncMode("none")
+      setKeySyncVersion((v) => v + 1)
+    } catch {
+      setSyncError("Incorrect password or failed to sync encryption key")
+    } finally {
+      setSyncingKeys(false)
+    }
+  }
+
   async function handleSubmit(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault()
     const content = messageInput.trim()
@@ -480,6 +550,9 @@ export default function ChatPage() {
     if (!selfKey) {
       const keys = await ensureUserKeys(user, api.updatePublicKey)
       selfKey = keys.publicKey
+    }
+    if (user.encrypted_private_key && user.public_key) {
+      selfKey = user.public_key
     }
 
     const participantIds = (activeRoom?.participants || []).filter((p) => p !== user.id)
@@ -945,6 +1018,44 @@ export default function ChatPage() {
                 </div>
               </header>
 
+              {keySyncMode !== "none" && (
+                <form
+                  onSubmit={handleKeySync}
+                  className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-200 bg-amber-50 px-4 py-2.5 text-xs text-amber-900 md:px-6"
+                >
+                  <div className="min-w-0 flex-1">
+                    <span className="font-semibold">
+                      {keySyncMode === "restore"
+                        ? "Unlock multi-device encryption: "
+                        : "Sync keys across devices: "}
+                    </span>
+                    <span>
+                      {keySyncMode === "restore"
+                        ? "Enter your account password to restore your decryption key on this device."
+                        : "Enter your account password once so your mobile & laptop can share the same decryption key."}
+                    </span>
+                    {syncError && <span className="ml-2 font-semibold text-red-600">{syncError}</span>}
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="password"
+                      required
+                      value={syncPassword}
+                      onChange={(e) => setSyncPassword(e.target.value)}
+                      placeholder="Account password"
+                      className="h-8 rounded-lg border border-amber-300 bg-white px-2.5 text-xs text-slate-800 outline-none focus:border-blue-400"
+                    />
+                    <button
+                      type="submit"
+                      disabled={syncingKeys}
+                      className="h-8 rounded-lg bg-amber-600 px-3 font-semibold text-white transition hover:bg-amber-700 disabled:opacity-50"
+                    >
+                      {syncingKeys ? "Syncing..." : keySyncMode === "restore" ? "Unlock" : "Sync Keys"}
+                    </button>
+                  </div>
+                </form>
+              )}
+
               {/* Messages — WhatsApp wallpaper feel */}
               <div
                 className="flex-1 overflow-y-auto px-3 py-5 sm:px-6 md:px-8 scrollbar-thin"
@@ -1079,7 +1190,7 @@ export default function ChatPage() {
                               </div>
 
                               {/* Action buttons — inline, visible on hover (always on touch) */}
-                              {!isDeleted && (
+                              {!isDeleted && !m.id.startsWith("temp-") && (
                                 <div
                                   className="mt-1 flex items-center justify-end gap-1 opacity-100 transition-opacity duration-150 sm:opacity-0 sm:group-hover:opacity-100"
                                   onClick={(e) => e.stopPropagation()}

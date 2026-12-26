@@ -6,6 +6,7 @@ export type User = {
 	email?: string
 	avatar_url?: string
 	public_key?: string
+	encrypted_private_key?: string
 }
 
 type AuthState = {
